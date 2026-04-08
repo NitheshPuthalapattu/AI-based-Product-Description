@@ -1,20 +1,29 @@
 """
-Vision Service — Grok Vision API integration for image-based product description generation.
-Uses xAI's grok-2-vision-1212 model with vision capabilities to analyze
-product images and generate SEO-optimized, high-converting e-commerce copy.
+Vision Service — multimodal generation for product image descriptions.
+Primary provider is xAI (when available), with free local Ollama fallback.
 """
 
-import openai
-import base64
-import httpx
 import os
 from typing import Tuple, Optional
-from pathlib import Path
+
+import base64
+import httpx
+
+try:
+    import openai
+except ImportError:  # Keep app bootable even without xAI SDK.
+    openai = None
 
 # ─── Configuration ────────────────────────────────────────────────────────────
-# Grok model with vision capabilities (override via XAI_VISION_MODEL in .env)
+# xAI model (override via XAI_VISION_MODEL in .env)
 GROK_VISION_MODEL = os.environ.get("XAI_VISION_MODEL", "grok-2-vision-latest")
 XAI_BASE_URL = "https://api.x.ai/v1"
+XAI_TIMEOUT = 60.0
+
+# Free local fallback (Ollama with vision model, e.g. llava:latest)
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
+OLLAMA_VISION_MODEL = os.environ.get("OLLAMA_VISION_MODEL", "llava:latest")
+OLLAMA_TIMEOUT = 120.0
 
 
 def _build_vision_prompt(tone: str, primary_keyword: Optional[str] = None) -> str:
@@ -143,24 +152,22 @@ def _parse_vision_response(raw_text: str) -> dict:
     return result
 
 
-async def analyze_image_from_base64(
+async def _analyze_with_xai_base64(
     image_data: str,
     media_type: str,
-    tone: str = "friendly",
-    primary_keyword: Optional[str] = None,
+    tone: str,
+    primary_keyword: Optional[str],
 ) -> Tuple[dict, str]:
-    """
-    Analyze a base64-encoded product image using Grok Vision.
-    Returns (parsed_description_dict, model_used).
-    """
-    client = openai.OpenAI(
-        api_key=os.environ.get("XAI_API_KEY"),
-        base_url=XAI_BASE_URL,
-    )
+    """Attempt vision generation with xAI."""
+    if openai is None:
+        raise RuntimeError("xAI SDK not installed. Install `openai` package.")
+    xai_key = os.environ.get("XAI_API_KEY")
+    if not xai_key:
+        raise RuntimeError("XAI_API_KEY is not set.")
+
+    client = openai.OpenAI(api_key=xai_key, base_url=XAI_BASE_URL, timeout=XAI_TIMEOUT)
 
     prompt = _build_vision_prompt(tone, primary_keyword)
-
-    # Build the data URL for the base64 image (OpenAI-compatible format)
     data_url = f"data:{media_type};base64,{image_data}"
 
     try:
@@ -187,7 +194,6 @@ async def analyze_image_from_base64(
         raw_response = response.choices[0].message.content
         parsed = _parse_vision_response(raw_response)
         return parsed, GROK_VISION_MODEL
-
     except openai.AuthenticationError:
         raise RuntimeError(
             "Invalid xAI API key. Please set XAI_API_KEY environment variable."
@@ -205,23 +211,23 @@ async def analyze_image_from_base64(
                 "xAI account has no credits/license. Add credits in xAI console, then retry."
             )
         raise RuntimeError(f"Grok API error: {message}")
-    except Exception as e:
-        raise RuntimeError(f"Unexpected error calling Grok Vision: {str(e)}")
+    except Exception as exc:
+        raise RuntimeError(f"Unexpected error calling Grok Vision: {str(exc)}")
 
 
-async def analyze_image_from_url(
+async def _analyze_with_xai_url(
     image_url: str,
-    tone: str = "friendly",
-    primary_keyword: Optional[str] = None,
+    tone: str,
+    primary_keyword: Optional[str],
 ) -> Tuple[dict, str]:
-    """
-    Pass an image URL directly to Grok Vision (no need to download first).
-    Grok supports direct image URLs in the OpenAI-compatible format.
-    """
-    client = openai.OpenAI(
-        api_key=os.environ.get("XAI_API_KEY"),
-        base_url=XAI_BASE_URL,
-    )
+    """Attempt vision generation with xAI using direct image URL."""
+    if openai is None:
+        raise RuntimeError("xAI SDK not installed. Install `openai` package.")
+    xai_key = os.environ.get("XAI_API_KEY")
+    if not xai_key:
+        raise RuntimeError("XAI_API_KEY is not set.")
+
+    client = openai.OpenAI(api_key=xai_key, base_url=XAI_BASE_URL, timeout=XAI_TIMEOUT)
 
     prompt = _build_vision_prompt(tone, primary_keyword)
 
@@ -249,7 +255,6 @@ async def analyze_image_from_url(
         raw_response = response.choices[0].message.content
         parsed = _parse_vision_response(raw_response)
         return parsed, GROK_VISION_MODEL
-
     except openai.AuthenticationError:
         raise RuntimeError(
             "Invalid xAI API key. Please set XAI_API_KEY environment variable."
@@ -267,5 +272,95 @@ async def analyze_image_from_url(
                 "xAI account has no credits/license. Add credits in xAI console, then retry."
             )
         raise RuntimeError(f"Grok API error: {message}")
-    except Exception as e:
-        raise RuntimeError(f"Unexpected error calling Grok Vision: {str(e)}")
+    except Exception as exc:
+        raise RuntimeError(f"Unexpected error calling Grok Vision: {str(exc)}")
+
+
+async def _analyze_with_ollama_base64(
+    image_data: str,
+    tone: str,
+    primary_keyword: Optional[str],
+) -> Tuple[dict, str]:
+    """Use free local Ollama vision as fallback."""
+    prompt = _build_vision_prompt(tone, primary_keyword)
+    payload = {
+        "model": OLLAMA_VISION_MODEL,
+        "prompt": prompt,
+        "images": [image_data],
+        "stream": False,
+        "options": {"temperature": 0.4, "num_predict": 900},
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=OLLAMA_TIMEOUT) as client:
+            response = await client.post(f"{OLLAMA_BASE_URL}/api/generate", json=payload)
+            response.raise_for_status()
+        raw_response = response.json().get("response", "").strip()
+        if not raw_response:
+            raise RuntimeError("Ollama returned empty response for vision generation.")
+        return _parse_vision_response(raw_response), OLLAMA_VISION_MODEL
+    except httpx.ConnectError:
+        raise RuntimeError(
+            "Vision unavailable: cannot connect to Ollama. Run `ollama serve` and pull a vision model "
+            f"(e.g. `ollama pull {OLLAMA_VISION_MODEL}`)."
+        )
+    except httpx.HTTPStatusError as exc:
+        raise RuntimeError(f"Ollama vision error HTTP {exc.response.status_code}: {exc.response.text}")
+    except Exception as exc:
+        raise RuntimeError(f"Ollama vision fallback failed: {str(exc)}")
+
+
+async def analyze_image_from_base64(
+    image_data: str,
+    media_type: str,
+    tone: str = "friendly",
+    primary_keyword: Optional[str] = None,
+) -> Tuple[dict, str]:
+    """
+    Analyze a base64 image with xAI first; fallback to free local Ollama vision.
+    """
+    try:
+        return await _analyze_with_xai_base64(
+            image_data=image_data,
+            media_type=media_type,
+            tone=tone,
+            primary_keyword=primary_keyword,
+        )
+    except RuntimeError:
+        return await _analyze_with_ollama_base64(
+            image_data=image_data,
+            tone=tone,
+            primary_keyword=primary_keyword,
+        )
+
+
+async def analyze_image_from_url(
+    image_url: str,
+    tone: str = "friendly",
+    primary_keyword: Optional[str] = None,
+) -> Tuple[dict, str]:
+    """
+    Analyze image URL with xAI first; fallback by downloading and using local Ollama.
+    """
+    try:
+        return await _analyze_with_xai_url(
+            image_url=image_url,
+            tone=tone,
+            primary_keyword=primary_keyword,
+        )
+    except RuntimeError:
+        try:
+            async with httpx.AsyncClient(timeout=40.0, follow_redirects=True) as client:
+                img_resp = await client.get(image_url)
+                img_resp.raise_for_status()
+            image_bytes = img_resp.content
+            image_b64 = base64.b64encode(image_bytes).decode("utf-8")
+            return await _analyze_with_ollama_base64(
+                image_data=image_b64,
+                tone=tone,
+                primary_keyword=primary_keyword,
+            )
+        except httpx.HTTPStatusError as exc:
+            raise RuntimeError(f"Failed to download image for Ollama fallback: HTTP {exc.response.status_code}")
+        except Exception as exc:
+            raise RuntimeError(f"Vision unavailable on both xAI and local fallback: {str(exc)}")
