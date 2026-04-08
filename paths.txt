@@ -1,0 +1,5 @@
+C:\Users\HP\AppData\Local\Programs\Python\Python314\python.exe
+C:\Users\HP\AppData\Local\Programs\Python\Python312\python.exe
+C:\Users\HP\miniconda3\python.exe
+C:\Users\HP\AppData\Local\Programs\Python\Python312\Scripts\pip.exe
+C:\Users\HP\miniconda3\Scripts\pip.exe
